@@ -8,19 +8,25 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Lock
+from threading import Event, Lock
 
 from manuscript import (
     PARALLEL_PAGE_CHOICES, Chapter, Config, SyncError, body_text, exclusive, heading, load_state,
     read_manuscript, save_state, select_chapters,
 )
 from writer import (
-    Catalog, LoginRequired, RateLimited, ReadInterrupted, Rejected, Remote, Writer, number, start_worker, start_writer,
+    AttachmentEditConflict, Catalog, LoginRequired, RateLimited, ReadInterrupted, Rejected, Remote,
+    Writer, number, start_worker, start_writer,
 )
 
-CHECKED = {"draft", "published", "submitted", "listed"}
+CHECKED = {"draft", "published", "listed"}
+READBACK_ADJUSTMENTS = {"masked": "回读有星号遮蔽", "space_adjusted": "回读少了部分行内空格"}
 WAITING_REVIEW = {"1", "3"}
 SERIAL_CHECK_BATCH_SIZE = 18
+
+
+class UnconfirmedWrite(SyncError):
+    pass
 
 
 def index_remote(rows: tuple[Remote, ...], local: dict[int, Chapter]) -> dict[int, Remote]:
@@ -65,6 +71,25 @@ def content_digest(chapter: Chapter, name: str, content: str) -> str | None:
     if name.strip() == chapter.title:
         return Chapter(chapter.number, chapter.title, body_text(content)).digest
     return None
+
+
+def readback_adjustments(chapter: Chapter, name: str, content: str) -> tuple[int, int]:
+    if heading(name) != (chapter.number, chapter.title) and name.strip() != chapter.title:
+        return 0, 0
+    expected = chapter.body
+    position = masked = removed_spaces = 0
+    for char in body_text(content):
+        while position < len(expected) and expected[position] == " " and char != " ":
+            position += 1
+            removed_spaces += 1
+        if position == len(expected):
+            return 0, 0
+        if expected[position] != char:
+            if char != "*" or expected[position].isspace():
+                return 0, 0
+            masked += 1
+        position += 1
+    return (masked, removed_spaces) if position == len(expected) else (0, 0)
 
 
 class SyncRun:
@@ -158,6 +183,21 @@ class SyncRun:
                 self.state["pending"][key] = entry.copy()
             save_state(self.config.state_file, self.state)
 
+    def record_adjusted_readback(self, chapter: Chapter, remote: Remote, name: str, text: str,
+                                 *, clear_pending: bool = False) -> bool:
+        masked, spaces = readback_adjustments(chapter, name, text)
+        if not (masked or spaces):
+            return False
+        self.record(chapter, "masked" if masked else "space_adjusted", remote, clear_pending=clear_pending)
+        changes = []
+        if masked:
+            changes.append(f"{masked} 个字符显示为星号")
+        if spaces:
+            changes.append(f"少了 {spaces} 个行内空格")
+        kind = "草稿" if remote.kind == "draft" else "已发修订"
+        print(f"第{chapter.number}章已回读{kind}，{'、'.join(changes)}。", flush=True)
+        return True
+
     def resolve_pending(self, chapter: Chapter, retry: bool = False) -> None:
         pending = self.pending(chapter)
         if not pending:
@@ -176,12 +216,17 @@ class SyncRun:
                     self.record_pending(chapter, None)
                 print(f"第{number}章上次操作已从后台回读确认。", flush=True)
                 return
+            if (pending["mode"] == "sync" and pending["hash"] == chapter.digest
+                    and existing.id == pending.get("remote_id")
+                    and (existing.volume_id is None or current.volume_id == existing.volume_id)):
+                if self.record_adjusted_readback(chapter, existing, current.name, current.text, clear_pending=True):
+                    return
         if retry:
             self.record_pending(chapter, None)
             print(f"已按本次指令解除第{number}章的待确认记录。", flush=True)
             return
-        raise SyncError(f"第{number}章上次写入结果待确认。工具已复查后台。"
-                        "如已人工确认可重试，请加 --retry-unconfirmed。")
+        raise UnconfirmedWrite(f"第{number}章上次写入结果待确认。"
+                               "核对后台后，可用 --retry-unconfirmed 重试该章。")
 
     @staticmethod
     def publication_status(remote: Remote) -> str:
@@ -197,16 +242,38 @@ class SyncRun:
         kind = "草稿" if remote.kind == "draft" else "已发目录"
         print(f"第{chapter.number}章 · {kind} · {'与本地一致' if same else '有差异'} · {chapter.title}", flush=True)
 
-    def already_synced(self, chapter: Chapter) -> bool:
+    def cached_sync_message(self, chapter: Chapter) -> str | None:
         remote = self.published.get(chapter.number) or self.drafts.get(chapter.number)
         key = str(chapter.number)
         with self.state_lock:
             if key in self.state["pending"]:
-                return False
+                return None
             record = self.state["chapters"].get(key, {})
-        return bool(not self.recheck and record.get("hash") == chapter.digest
-                    and remote and record.get("remote_id") == remote.id and record.get("status") in CHECKED
-                    and heading(remote.name) == (chapter.number, chapter.title))
+        if (self.recheck or record.get("hash") != chapter.digest
+                or remote is None or record.get("remote_id") != remote.id):
+            return None
+        status = record.get("status")
+        if (status in READBACK_ADJUSTMENTS and heading(remote.name) == (chapter.number, chapter.title)
+                and (remote.kind == "draft" or self.publication_status(remote) == "published")):
+            kind = "草稿" if remote.kind == "draft" else "已发修订"
+            return f"{kind}已确认，{READBACK_ADJUSTMENTS[status]}"
+        if status == "submitted":
+            if remote.review == "5":
+                return "当前版本审核未通过，待修改"
+            if remote.review == "3":
+                return "当前版本机审拒绝，等待最终审核"
+            if remote.review in WAITING_REVIEW or remote.shielded:
+                return "当前版本已提交审核，等待后台回读"
+            return None
+        if status == "listed" and self.publication_status(remote) == "published":
+            return None
+        if status in CHECKED and heading(remote.name) == (chapter.number, chapter.title):
+            if remote.review in WAITING_REVIEW:
+                return "当前版本在审核中"
+            if remote.review == "5":
+                return "当前版本审核未通过，待修改"
+            return "已同步"
+        return None
 
     def process(self, chapter: Chapter, mode: str) -> None:
         self.resolve_pending(chapter)
@@ -217,8 +284,9 @@ class SyncRun:
         if record.get("status") == "submitted" and published is None:
             print(f"第{chapter.number}章已有平台受理回执，等待进入已发目录。", flush=True)
             return
-        if mode == "sync" and self.already_synced(chapter):
-            print(f"第{chapter.number}章已同步。", flush=True)
+        message = self.cached_sync_message(chapter) if mode == "sync" else None
+        if message:
+            print(f"第{chapter.number}章{message}。", flush=True)
             return
         current = self.writer.inspect(remote) if remote else None
         current_hash = content_digest(chapter, current.name, current.text) if current else None
@@ -228,24 +296,31 @@ class SyncRun:
                 self.record(chapter, status, remote)
                 print(f"第{chapter.number}章后台已有相同的{'已发章节' if published else '草稿'}。", flush=True)
                 return
-        if (record.get("status") == "submitted" and published and published.review != "5"
-                and record.get("hash") != current_hash):
-            print(f"第{chapter.number}章已有平台受理回执，等待当前版本可回读。", flush=True)
-            return
-        if published:
-            if mode == "sync":
-                print(f"第{chapter.number}章已发版本有差异，可通过 publish 提交修订。", flush=True)
+        if (mode == "sync" and current and record.get("remote_id") == remote.id
+                and record.get("hash") == chapter.digest
+                and (record.get("status") == "submitted" or record.get("status") in READBACK_ADJUSTMENTS)
+                and (remote.kind == "draft" or self.publication_status(remote) == "published")):
+            if self.record_adjusted_readback(chapter, remote, current.name, current.text):
                 return
+        if record.get("status") == "submitted" and published and record.get("remote_id") == published.id:
+            if published.review == "5" and mode == "sync" and record.get("hash") == chapter.digest:
+                print(f"第{chapter.number}章当前版本审核未通过，待修改。", flush=True)
+                return
+            if published.review != "5" and record.get("hash") != current_hash:
+                print(f"第{chapter.number}章已有平台受理回执，等待当前版本可回读。", flush=True)
+                return
+        if published:
             if published.review in WAITING_REVIEW or published.shielded:
                 print(f"第{chapter.number}章处于审核或屏蔽状态，需等后台状态明确后再修改。", flush=True)
                 return
-            if published.review not in {"2", "5"}:
+            if published.review not in {"2", "4", "5"}:
                 raise SyncError(f"第{chapter.number}章的后台审核状态无法确认。")
         volume = choose_volume(self.catalog, self.volume, current.volume_id if current else None)
-        prepared = self.writer.prepare(chapter, remote, volume, publish=mode == "publish")
+        submitting = published is not None or mode == "publish"
+        prepared = self.writer.prepare(chapter, remote, volume, publish=submitting)
         pending = {
-            "hash": chapter.digest, "mode": mode,
-            "remote_id": remote.id if remote and (mode == "sync" or published) else None,
+            "hash": chapter.digest, "mode": "publish" if submitting else "sync",
+            "remote_id": remote.id if remote and (not submitting or published) else None,
         }
         self.record_pending(chapter, pending)
         try:
@@ -255,7 +330,7 @@ class SyncRun:
                 self.record_pending(chapter, None)
             raise
 
-        if mode == "publish":
+        if submitting:
             # A positive writer response proves submission even if the review queue is not readable yet.
             self.record(chapter, "submitted", published, clear_pending=True)
             print(f"第{chapter.number}章已提交审核。", flush=True)
@@ -266,6 +341,8 @@ class SyncRun:
                 if content_digest(chapter, after.name, after.text) == chapter.digest:
                     self.record(chapter, "published", refreshed)
                     print(f"第{chapter.number}章已在后台回读到当前发布版本。", flush=True)
+                else:
+                    self.record_adjusted_readback(chapter, refreshed, after.name, after.text)
             return
 
         stored = receipt.get("draft")
@@ -280,8 +357,12 @@ class SyncRun:
                 or (remote is not None and confirmed.id != remote.id)):
             raise SyncError(f"后台没有回读到第{chapter.number}章的对应草稿。")
         after = self.writer.inspect(confirmed)
-        if after.volume_id != volume.id or content_digest(chapter, after.name, after.text) != chapter.digest:
-            raise SyncError(f"第{chapter.number}章草稿回读的标题、正文或分卷与本地不符。")
+        if after.volume_id != volume.id:
+            raise UnconfirmedWrite(f"第{chapter.number}章草稿的分卷回读不符，需核对。")
+        if content_digest(chapter, after.name, after.text) != chapter.digest:
+            if self.record_adjusted_readback(chapter, confirmed, after.name, after.text, clear_pending=True):
+                return
+            raise UnconfirmedWrite(f"第{chapter.number}章草稿的标题或正文回读不符，需核对。")
         self.record(chapter, "draft", confirmed, clear_pending=True)
         print(f"第{chapter.number}章已保存到草稿箱并回读。", flush=True)
 
@@ -380,10 +461,10 @@ def make_parser():
     parser = argparse.ArgumentParser(description="次元姬章节同步与发布")
     parser.add_argument("--config", type=Path, default=Path("ciyuanji_sync_config.json"), help="逐书 JSON 配置")
     modes = parser.add_subparsers(dest="mode")
-    modes.add_parser("login", help="登录作者后台并查看作品书号")
+    modes.add_parser("login", help="查询当前账号的作品与书号")
     for mode, description in {
         "plan": "按本地指纹预览待同步章", "check": "只读核对后台作品和章节",
-        "sync": "将改动保存到草稿箱", "publish": "发布指定章节或提交已发修订审核",
+        "sync": "同步新稿到草稿箱并提交已发章节修订", "publish": "发布指定章节或提交已发修订审核",
     }.items():
         command = modes.add_parser(mode, help=description)
         targets = command.add_mutually_exclusive_group()
@@ -400,35 +481,25 @@ def make_parser():
     return parser
 
 
-def choose_interactive(parser, config: Path):
-    print("1 核对后台\n2 同步草稿\n3 发布或提交修订\n4 登录和查看书号\n0 退出")
-    modes = {"1": "check", "2": "sync", "3": "publish", "4": "login"}
-    mode = modes.get(input("请选择操作：").strip())
-    if not mode:
-        return None
-    if mode == "login":
-        return parser.parse_args(["--config", str(config), mode])
-    selection = input("输入章号或范围，如 2,5,8-12。回车选择全部：").strip()
-    args = ["--config", str(config), mode, "--chapters", selection] if selection else [
-        "--config", str(config), mode, "--all"
-    ]
-    if mode == "publish":
-        if input("本次会提交平台审核。输入「发布」继续：").strip() != "发布":
-            return None
-        args.append("--confirm-publish")
-    return parser.parse_args(args)
+def choose_interactive() -> str | None:
+    print("1 核对后台\n2 同步章节\n3 发布章节\n0 退出")
+    return {"1": "check", "2": "sync", "3": "publish"}.get(input("请选择操作：").strip())
 
 
-def execute(args, config: Config) -> int:
+def read_selection(config: Config, selection: str | None) -> tuple[dict[int, Chapter], list[Chapter]]:
+    local = read_manuscript(config.source)
+    return local, select_chapters(local, selection)
+
+
+def execute(args, config: Config, *, interactive: bool = False) -> int:
     if args.mode == "login":
         with start_writer(config) as writer:
             for book in writer.login():
                 print(f"{book.get('bookId')}  {book.get('bookName')}")
         return 0
 
-    local = read_manuscript(config.source)
-    selected = select_chapters(local, args.chapters)
     if args.mode == "plan":
+        _, selected = read_selection(config, args.chapters)
         state = load_state(config.state_file, config.book_id)
         planned = [c for c in selected if str(c.number) in state["pending"]
                    or state["chapters"].get(str(c.number), {}).get("hash") != c.digest]
@@ -439,17 +510,26 @@ def execute(args, config: Config) -> int:
             waiting = "、".join(sorted(state["pending"], key=int))
             print(f"还有第{waiting}章写入结果待确认。")
         return 0
-    if args.mode == "publish" and (not args.confirm_publish or not (args.all or args.chapters)):
+    if args.mode == "publish" and not interactive and (not args.confirm_publish or not (args.all or args.chapters)):
         raise SyncError("发布需指定 --chapters 或 --all，并传入 --confirm-publish。")
 
+    scope = None if interactive else read_selection(config, args.chapters)
+    check_chapters = interactive or bool(args.all or args.chapters)
     requested_pages = getattr(args, "jobs", None)
     pages = requested_pages or config.parallel_pages
-    if args.mode == "publish" or (args.mode == "check" and not (args.all or args.chapters)):
+    if args.mode == "publish" or (args.mode == "check" and not check_chapters):
         pages = 1
-    if args.mode == "check" and requested_pages is None and len(selected) <= SERIAL_CHECK_BATCH_SIZE:
+    if args.mode == "check" and requested_pages is None and scope and len(scope[1]) <= SERIAL_CHECK_BATCH_SIZE:
         pages = 1
-    with exclusive(config.state_file.parent / "sync.lock"), start_writer(config, parallel=pages > 1 and len(selected) > 1) as writer:
+    parallel = pages > 1 and (scope is None or len(scope[1]) > 1)
+    with exclusive(config.state_file.parent / "sync.lock"), start_writer(config, parallel=parallel) as writer:
         book = writer.bind(config)
+        if scope is None:
+            selection = input("在此窗口输入章号或范围，如 2,5,8-12。回车选择全部：").strip()
+            scope = read_selection(config, selection or None)
+            if args.mode == "publish" and input("本次会提交平台审核。输入「发布」继续：").strip() != "发布":
+                return 0
+        local, selected = scope
         state = load_state(config.state_file, writer.book_id)
         run = SyncRun(writer, config, local, state, getattr(args, "volume", "") or config.volume,
                       getattr(args, "recheck", False))
@@ -462,7 +542,7 @@ def execute(args, config: Config) -> int:
             pages = 1
         print(f"已核对《{book.get('bookName')}》书号 {writer.book_id}。本地 {len(local)} 章，"
               f"已发目录 {len(run.catalog.published)} 章，草稿 {len(run.catalog.drafts)} 章。", flush=True)
-        if args.mode == "check" and not (args.all or args.chapters):
+        if args.mode == "check" and not check_chapters:
             return 0
         if getattr(args, "retry_unconfirmed", False):
             # The option applies to existing records within the selection, before any new submissions.
@@ -471,37 +551,64 @@ def execute(args, config: Config) -> int:
         if args.mode == "sync":
             pending = []
             for chapter in selected:
-                if run.already_synced(chapter):
-                    print(f"第{chapter.number}章已同步。", flush=True)
+                message = run.cached_sync_message(chapter)
+                if message:
+                    print(f"第{chapter.number}章{message}。", flush=True)
                 else:
                     pending.append(chapter)
             selected = pending
+
+        incomplete = Event()
 
         def action(worker, chapter):
             if args.mode == "check":
                 worker.check(chapter)
             else:
-                worker.process(chapter, args.mode)
+                try:
+                    worker.process(chapter, args.mode)
+                except UnconfirmedWrite as exc:
+                    incomplete.set()
+                    print(str(exc), file=sys.stderr, flush=True)
+                except AttachmentEditConflict as exc:
+                    incomplete.set()
+                    print(f"第{chapter.number}章待同步。{exc}", file=sys.stderr, flush=True)
 
-        if pages > 1 and len(selected) > 1 and writer.endpoint:
+        draft_chapters = []
+        if pages > 1 and writer.endpoint and args.mode == "sync":
+            published_chapters = []
+            for chapter in selected:
+                batch = published_chapters if chapter.number in run.published else draft_chapters
+                batch.append(chapter)
+            selected = published_chapters
+
+        use_parallel = pages > 1 and len(selected) > 1 and writer.endpoint
+        if use_parallel:
             run_parallel(run, selected, pages, action)
         else:
             if pages > 1 and len(selected) > 1:
                 print("浏览器当前无法建立工作标签页，本批使用单页。", flush=True)
             for chapter in selected:
                 run.request(lambda: action(run, chapter))
-    return 0
+        if draft_chapters:
+            if use_parallel:
+                run.initialize()
+            print(f"使用单个工作页保存并回读 {len(draft_chapters)} 章草稿。", flush=True)
+            for chapter in draft_chapters:
+                run.request(lambda: action(run, chapter))
+    return int(incomplete.is_set())
 
 
 def main(argv=None) -> int:
     parser = make_parser()
     args = parser.parse_args(argv)
     try:
-        if not args.mode:
-            args = choose_interactive(parser, args.config)
-            if args is None:
+        interactive = args.mode is None
+        if interactive:
+            mode = choose_interactive()
+            if mode is None:
                 return 0
-        return execute(args, Config.load(args.config))
+            args = parser.parse_args(["--config", str(args.config), mode])
+        return execute(args, Config.load(args.config), interactive=interactive)
     except (SyncError, OSError, ValueError) as exc:
         print(str(exc), file=sys.stderr)
         return 1

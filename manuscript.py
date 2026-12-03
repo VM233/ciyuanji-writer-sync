@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -207,7 +208,14 @@ def save_state(path: Path, state: dict) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     try:
         temporary.write_text(json.dumps(state, ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
-        temporary.replace(path)
+        for attempt in range(4):
+            try:
+                temporary.replace(path)
+                break
+            except PermissionError as exc:
+                if getattr(exc, "winerror", None) not in {5, 32} or attempt == 3:
+                    raise
+                time.sleep(0.1 * (2 ** attempt))
     finally:
         temporary.unlink(missing_ok=True)
 

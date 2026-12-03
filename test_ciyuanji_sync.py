@@ -1,17 +1,41 @@
 import json
 import tempfile
 import unittest
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext, redirect_stdout
+from io import StringIO
 from pathlib import Path
 from threading import Barrier, Event, Lock
 from unittest import mock
 
-from ciyuanji_sync import SyncRun, content_digest, index_remote, make_parser, run_parallel
-from manuscript import Chapter, Config, SyncError, heading, load_state, read_manuscript, select_chapters
-from writer import Catalog, Content, LoginRequired, RateLimited, ReadInterrupted, Remote, Volume, Writer
+from ciyuanji_sync import SyncRun, content_digest, index_remote, main, make_parser, readback_adjustments, run_parallel
+from manuscript import Chapter, Config, SyncError, heading, load_state, read_manuscript, save_state, select_chapters
+from writer import Catalog, Content, LoginRequired, Prepared, RateLimited, ReadInterrupted, Rejected, Remote, SAVE, Volume, Writer
 
 
 class ManuscriptTests(unittest.TestCase):
+    def test_save_state_retries_a_transient_windows_replace_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "state.json"
+            state = load_state(path, 1)
+            replace = Path.replace
+            sharing_error = PermissionError("state file temporarily unavailable")
+            sharing_error.winerror = 5
+            attempts = iter((False, True))
+
+            def interrupted_replace(source, target):
+                if not next(attempts):
+                    raise sharing_error
+                return replace(source, target)
+
+            with (
+                mock.patch.object(Path, "replace", autospec=True, side_effect=interrupted_replace),
+                mock.patch("manuscript.time.sleep") as wait,
+            ):
+                save_state(path, state)
+            wait.assert_called_once_with(0.1)
+            self.assertTrue(path.is_file())
+            self.assertEqual(load_state(path, 1), state)
+
     def test_single_file_and_ranges(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "章节.txt"
@@ -43,6 +67,11 @@ class ManuscriptTests(unittest.TestCase):
         self.assertEqual(upgraded["version"], 2)
         self.assertEqual(upgraded["pending"], {"3": old_pending})
         self.assertEqual(upgraded["chapters"], original["chapters"])
+
+    def test_readback_adjustments_accept_only_asterisks_and_removed_spaces(self):
+        chapter = Chapter(1, "开篇", "【@同伴 到吗？】\n旧词。")
+        self.assertEqual((2, 1), readback_adjustments(chapter, chapter.name, "【@同伴到吗？】\n**。"))
+        self.assertEqual((0, 0), readback_adjustments(chapter, chapter.name, "【@同伴来吗？】\n**。"))
 
 
 class LoginTests(unittest.TestCase):
@@ -119,6 +148,89 @@ class LoginTests(unittest.TestCase):
         with self.assertRaises(PlaywrightError):
             portal._data(response, writing=True)
 
+    def test_new_draft_save_refuses_to_overwrite_a_selected_existing_draft(self):
+        page = mock.Mock(url="https://author.ciyuanji.com/writing/draft/1")
+        page.locator.return_value.input_value.return_value = "8"
+        portal = Writer(page, 15)
+        action = mock.Mock()
+        prepared = Prepared(action, SAVE, "/writing/draft/1", "第2章 示例", None)
+        with self.assertRaisesRegex(Rejected, "编辑器目标发生变化"):
+            portal.write(prepared)
+        action.click.assert_not_called()
+
+    def test_read_timeout_can_retry_without_treating_a_write_as_repeatable(self):
+        page = mock.Mock(url="https://author.ciyuanji.com/")
+        portal = Writer(page, 15)
+        with mock.patch("writer.time.monotonic", side_effect=[0, 13]), self.assertRaises(ReadInterrupted):
+            portal._wait_data("chapter/getChapterDraftById", 0)
+        with mock.patch("writer.time.monotonic", side_effect=[0, 13]), self.assertRaises(SyncError) as failure:
+            portal._wait_data(SAVE, 0, method="POST")
+        self.assertNotIsInstance(failure.exception, ReadInterrupted)
+
+
+class InteractiveEntryTests(unittest.TestCase):
+    def test_operation_waits_for_login_before_asking_for_chapters(self):
+        config = Config(Path("manuscript"), Path("state.json"), Path("profile"),
+                        1, "示例", "正文", None, 15)
+        chapter = Chapter(2, "访客", "访客来了。")
+        remote = Remote(8, chapter.name, "published", 7, "2")
+
+        for choice in ("1", "3"):
+            with self.subTest(choice=choice):
+                steps = []
+                page = mock.Mock(url="about:blank")
+                portal = Writer(page, config.login_timeout)
+                page.locator.return_value.text_content.return_value = json.dumps({
+                    "props": {"pageProps": {"bookList": [{"bookId": 1, "bookName": "示例"}]}}
+                })
+
+                def goto(*args, **kwargs):
+                    steps.append("打开后台")
+                    page.url = "https://author.ciyuanji.com/login"
+
+                def finish_login(*args, **kwargs):
+                    steps.append("登录完成")
+                    page.url = "https://author.ciyuanji.com/"
+
+                def input_result(prompt):
+                    if "操作" in prompt:
+                        steps.append("选择操作")
+                        return choice
+                    if "章号" in prompt:
+                        steps.append("选择章节")
+                        return "2"
+                    steps.append("取消发布")
+                    return ""
+
+                def read_catalog():
+                    steps.append("读取目录")
+                    return Catalog((Volume(7, "正文", 1),), (), (remote,))
+
+                page.goto.side_effect = goto
+                page.wait_for_url.side_effect = finish_login
+                with (
+                    redirect_stdout(StringIO()) as console,
+                    mock.patch("builtins.input", side_effect=input_result),
+                    mock.patch.object(Config, "load", return_value=config),
+                    mock.patch("ciyuanji_sync.exclusive", return_value=nullcontext()),
+                    mock.patch("ciyuanji_sync.start_writer", return_value=nullcontext(portal)) as start,
+                    mock.patch("ciyuanji_sync.read_manuscript", return_value={2: chapter}),
+                    mock.patch("ciyuanji_sync.load_state", return_value={"chapters": {}, "pending": {}}),
+                    mock.patch.object(portal, "catalog", side_effect=read_catalog),
+                    mock.patch.object(portal, "inspect", return_value=Content(chapter.name, chapter.body, 7, False)) as inspect,
+                ):
+                    self.assertEqual(0, main([]))
+
+                expected = ["选择操作", "打开后台", "登录完成", "选择章节"]
+                self.assertNotIn("4 登录", console.getvalue())
+                start.assert_called_once()
+                if choice == "1":
+                    self.assertEqual(expected + ["读取目录"], steps)
+                    inspect.assert_called_once_with(remote)
+                else:
+                    self.assertEqual(expected + ["取消发布"], steps)
+                    inspect.assert_not_called()
+
 
 class SyncTests(unittest.TestCase):
     def setUp(self):
@@ -145,6 +257,7 @@ class SyncTests(unittest.TestCase):
         state = load_state(self.config.state_file, 1)
         self.assertEqual({}, state["pending"])
         self.assertEqual({"hash": self.chapter.digest, "status": "draft", "remote_id": 19}, state["chapters"]["1"])
+        self.writer.prepare.assert_called_once_with(self.chapter, None, self.volume, publish=False)
         self.writer.inspect.assert_called_once_with(self.draft)
 
     def test_wrong_draft_receipt_preserves_pending_result(self):
@@ -155,6 +268,16 @@ class SyncTests(unittest.TestCase):
         self.assertEqual({}, state["chapters"])
         self.assertEqual(19, state["pending"]["1"]["remote_id"])
 
+    def test_sync_records_masked_draft_without_repeating_the_same_write(self):
+        self.writer.inspect.return_value = Content(self.chapter.name, "第一段。\n第二*。", 7, False)
+        self.run.process(self.chapter, "sync")
+        self.writer.catalog.return_value = Catalog((self.volume,), (self.draft,), ())
+        self.run.refresh()
+        self.run.process(self.chapter, "sync")
+        self.assertEqual("masked", self.run.state["chapters"]["1"]["status"])
+        self.assertEqual({}, self.run.state["pending"])
+        self.writer.write.assert_called_once()
+
     def test_expired_login_rebinds_and_resumes_original_action(self):
         self.writer.write.side_effect = [
             LoginRequired(rejected_request=True), {"draft": {"draftId": 19}},
@@ -164,12 +287,84 @@ class SyncTests(unittest.TestCase):
         self.assertEqual(2, self.writer.write.call_count)
         self.assertEqual("draft", load_state(self.config.state_file, 1)["chapters"]["1"]["status"])
 
-    def test_existing_published_content_is_never_replaced_by_sync(self):
-        self.run.published = {1: self.public}
-        self.writer.inspect.return_value = Content(self.chapter.name, "旧版正文。", 7, False)
+    def test_sync_submits_dirty_published_revision_once_even_if_directory_keeps_old_title(self):
+        old = Remote(self.public.id, "第1章 旧标题", "published", self.volume.id, "2")
+        self.run.published = {1: old}
+        self.writer.inspect.return_value = Content(old.name, "旧版正文。", 7, False)
+        reviewing = Remote(old.id, old.name, old.kind, old.volume_id, "1")
+        self.writer.catalog.return_value = Catalog((self.volume,), (), (reviewing,))
+        self.writer.write.return_value = {}
+
         self.run.process(self.chapter, "sync")
+        state = load_state(self.config.state_file, 1)
+        self.assertEqual({}, state["pending"])
+        self.assertEqual(
+            {"hash": self.chapter.digest, "status": "submitted", "remote_id": old.id}, state["chapters"]["1"],
+        )
+        self.assertIn("已提交审核", self.run.cached_sync_message(self.chapter))
+        self.run.process(self.chapter, "sync")
+        self.writer.prepare.assert_called_once_with(self.chapter, old, self.volume, publish=True)
+        self.writer.write.assert_called_once()
+        self.writer.draft_list.assert_not_called()
+
+    def test_sync_leaves_identical_published_version_alone(self):
+        self.run.published = {1: self.public}
+        self.run.process(self.chapter, "sync")
+        self.assertEqual("published", self.run.state["chapters"]["1"]["status"])
         self.writer.prepare.assert_not_called()
         self.writer.write.assert_not_called()
+
+    def test_sync_rechecks_submitted_revision_when_catalog_returns_a_published_chapter(self):
+        self.run.published = {1: self.public}
+        self.run.record(self.chapter, "submitted", self.public)
+        self.run.process(self.chapter, "sync")
+        self.writer.inspect.assert_called_once_with(self.public)
+        self.assertEqual("published", self.run.state["chapters"]["1"]["status"])
+        self.writer.write.assert_not_called()
+
+    def test_sync_confirms_a_published_revision_with_platform_masking(self):
+        self.run.published = {1: self.public}
+        self.run.record(self.chapter, "submitted", self.public)
+        self.writer.inspect.return_value = Content(self.chapter.name, "第一段。\n第二*。", 7, False)
+        self.run.process(self.chapter, "sync")
+        self.assertEqual("masked", self.run.state["chapters"]["1"]["status"])
+        self.writer.write.assert_not_called()
+
+    def test_sync_saves_an_editable_state_four_revision_without_marking_it_published(self):
+        editable = Remote(self.public.id, self.public.name, "published", 7, "4")
+        self.run.published = {1: editable}
+        self.writer.catalog.return_value = Catalog((self.volume,), (), (editable,))
+        self.writer.inspect.return_value = Content(self.chapter.name, "需要同步的旧稿。", 7, False)
+        self.run.process(self.chapter, "sync")
+        self.writer.prepare.assert_called_once_with(self.chapter, editable, self.volume, publish=True)
+        self.writer.write.assert_called_once()
+        self.assertEqual("submitted", self.run.state["chapters"]["1"]["status"])
+
+    def test_sync_keeps_dirty_chapters_pending_while_under_review_or_shielded(self):
+        self.writer.inspect.return_value = Content(self.chapter.name, "旧版正文。", 7, False)
+        for review, shielded in (("1", False), ("3", False), ("2", True)):
+            with self.subTest(review=review, shielded=shielded):
+                self.run.published = {1: Remote(self.public.id, self.public.name, "published", 7, review, shielded)}
+                self.run.process(self.chapter, "sync")
+        self.assertNotIn("1", self.run.state["chapters"])
+        self.writer.prepare.assert_not_called()
+
+    def test_sync_recovers_uncertain_revision_in_published_catalog_by_id(self):
+        self.run.published = {1: self.public}
+        self.writer.inspect.return_value = Content(self.chapter.name, "旧版正文。", 7, False)
+        self.writer.write.side_effect = SyncError("回执超时")
+        with self.assertRaisesRegex(SyncError, "回执超时"):
+            self.run.process(self.chapter, "sync")
+        state = load_state(self.config.state_file, 1)
+        self.assertEqual(
+            {"hash": self.chapter.digest, "mode": "publish", "remote_id": self.public.id}, state["pending"]["1"],
+        )
+
+        self.writer.inspect.return_value = Content(self.chapter.name, self.chapter.body, 7, False)
+        self.run.process(self.chapter, "sync")
+        self.writer.write.assert_called_once()
+        self.assertEqual("published", self.run.state["chapters"]["1"]["status"])
+        self.assertEqual({}, self.run.state["pending"])
 
     def test_publication_receipt_prevents_duplicate_submission(self):
         self.writer.write.return_value = {}
@@ -187,6 +382,26 @@ class SyncTests(unittest.TestCase):
         with self.assertRaisesRegex(SyncError, "上次写入结果待确认"):
             self.run.process(self.chapter, "sync")
         self.writer.write.assert_called_once()
+
+    def test_sync_continues_with_other_chapters_after_an_unconfirmed_write(self):
+        second = Chapter(2, "续篇", "本地正文。")
+        draft = Remote(20, second.name, "draft", self.volume.id)
+        self.writer.book_id = 1
+        self.writer.catalog.return_value = Catalog((self.volume,), (draft,), ())
+        self.writer.inspect.return_value = Content(second.name, second.body, self.volume.id, False)
+        self.run.record_pending(self.chapter, {"hash": self.chapter.digest, "mode": "sync", "remote_id": None})
+        with (
+            mock.patch.object(Config, "load", return_value=self.config),
+            mock.patch("ciyuanji_sync.read_manuscript", return_value={1: self.chapter, 2: second}),
+            mock.patch("ciyuanji_sync.start_writer", return_value=nullcontext(self.writer)),
+            mock.patch("sys.stderr", new_callable=StringIO) as errors,
+        ):
+            self.assertEqual(1, main(["sync", "--chapters", "1-2", "--jobs", "1"]))
+        self.assertIn("第1章上次写入结果待确认", errors.getvalue())
+        state = load_state(self.config.state_file, 1)
+        self.assertIn("1", state["pending"])
+        self.assertEqual("draft", state["chapters"]["2"]["status"])
+        self.writer.write.assert_not_called()
 
     def test_refresh_can_adopt_draft_after_interruption(self):
         self.writer.write.side_effect = SyncError("回执超时")

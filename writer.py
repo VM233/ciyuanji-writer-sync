@@ -57,6 +57,10 @@ class ReadInterrupted(SyncError):
     pass
 
 
+class AttachmentEditConflict(SyncError):
+    pass
+
+
 def number(value, label: str) -> int:
     if type(value) is int and value > 0:
         return value
@@ -112,6 +116,7 @@ class Prepared:
     endpoint: str
     path: str
     chapter_name: str
+    remote_id: int | None
 
 
 @contextlib.contextmanager
@@ -181,6 +186,10 @@ class Writer:
         self.page = page
         self.login_timeout = login_timeout
         self.endpoint = endpoint
+        # Cached author pages can load the chapter but leave its edit controls inactive.
+        network = page.context.new_cdp_session(page)
+        network.send("Network.enable")
+        network.send("Network.setCacheDisabled", {"cacheDisabled": True})
         self.book_id: int | None = None
         self.sequence = 0
         self.view_start = 0
@@ -248,7 +257,7 @@ class Writer:
         self.book_id = number(matches[0].get("bookId"), "书号")
         return matches[0]
 
-    def _open(self, section: str, *, created: bool = False) -> int:
+    def _open(self, section: str) -> int:
         if self.book_id is None:
             raise SyncError("请先绑定作者账号中的作品。")
         path = f"/writing/{section}/{self.book_id}"
@@ -256,8 +265,7 @@ class Writer:
         self.view_start = cursor
         self.section = None
         self.volume_chapters.clear()
-        self.page.goto(ORIGIN + path + ("?created=1" if created else ""),
-                       wait_until="domcontentloaded", timeout=TIMEOUT)
+        self.page.goto(ORIGIN + path, wait_until="domcontentloaded", timeout=TIMEOUT)
         self._assert_author()
         if urlsplit(self.page.url).path != path:
             raise SyncError("作者后台打开的书号或页面与配置不一致。")
@@ -315,7 +323,8 @@ class Writer:
                     return data
             self._assert_author()
             self.page.wait_for_timeout(100)
-        raise SyncError(f"等待次元姬「{endpoint.rsplit('/', 1)[-1]}」回执超时。")
+        error = ReadInterrupted if method == "GET" else SyncError
+        raise error(f"等待次元姬「{endpoint.rsplit('/', 1)[-1]}」回执超时。")
 
     @staticmethod
     def _rows(data: dict, field: str) -> list[dict]:
@@ -433,7 +442,9 @@ class Writer:
         if identity.input_value(timeout=TIMEOUT) != str(remote.id):
             row = self.page.locator(f"[class*='{list_class}']").get_by_text(remote.name, exact=True)
             expect(row).to_have_count(1, timeout=TIMEOUT)
-            after = self.sequence
+            # The draft page can start the selected draft's detail request before the first click.
+            if remote.kind != "draft":
+                after = self.sequence
             row.click(timeout=TIMEOUT)
         def matches(payload):
             detail = payload.get(data_key) or {}
@@ -469,23 +480,66 @@ class Writer:
     def _button(self, label: str):
         return self.page.get_by_role("button", name=label_pattern(label))
 
+    def _replace_plain_paragraphs(self, editor: str, previous: list[str], revised: list[str], *, apply: bool) -> None:
+        if len(previous) != len(revised):
+            raise AttachmentEditConflict("后台章节有附件且段落数量变化，请在原编辑器中核对附件位置。")
+
+        matched = self.page.evaluate(
+            """([id, previous, revised, apply]) => {
+                const body = window.tinymce.get(id).getBody();
+                const paragraphs = Array.from(body.children);
+                if (!body.querySelector('img, video, audio, iframe, figure, a')
+                    || paragraphs.length !== previous.length
+                    || paragraphs.some((paragraph, i) =>
+                        paragraph.tagName !== 'P' || paragraph.innerText.trim() !== previous[i])) {
+                    return false;
+                }
+                const edits = paragraphs.flatMap((paragraph, i) => previous[i] === revised[i]
+                    ? [] : [[paragraph, revised[i]]]);
+                if (edits.some(([paragraph]) => Array.from(paragraph.childNodes)
+                    .some(node => node.nodeType !== Node.TEXT_NODE))) {
+                    return false;
+                }
+                if (apply) {
+                    for (const [paragraph, text] of edits) {
+                        paragraph.replaceChildren(text);
+                    }
+                }
+                return true;
+            }""", [editor, previous, revised, apply]
+        )
+        if not matched:
+            raise AttachmentEditConflict("正文改动无法和后台的纯文字段落逐一对照，请在原编辑器中核对附件位置。")
+
     def prepare(self, chapter: Chapter, remote: Remote | None, volume: Volume,
                 *, publish: bool) -> Prepared:
-        from playwright.sync_api import expect
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout, expect
 
         field = self.page.locator("#chapterName")
         editor = "published_editor" if remote and remote.kind == "published" else "draft_editor"
         replace_body = True
+        attachment_edit = None
         if remote:
             previous = self.inspect(remote)
-            replace_body = body_text(previous.text) != chapter.body
+            previous_body = body_text(previous.text)
+            replace_body = previous_body != chapter.body
             if previous.has_media and replace_body:
-                raise SyncError("后台章节含图片或书籍引用，请在原编辑器中维护附件。")
+                attachment_edit = (previous_body.split("\n"), chapter.body.split("\n"))
+                self._replace_plain_paragraphs(editor, *attachment_edit, apply=False)
             if editor == "published_editor":
-                self._button("修改").click(timeout=TIMEOUT)
+                try:
+                    self._button("修改").click(timeout=TIMEOUT)
+                    self._button("保存").wait_for(state="visible", timeout=TIMEOUT)
+                except PlaywrightTimeout as exc:
+                    self._assert_author()
+                    raise ReadInterrupted(f"第{chapter.number}章编辑器未进入修改状态。") from exc
         else:
-            after = self._open("draft", created=True)
-            self.volumes = self._volume_list(after)
+            if self.section != "draft":
+                drafts = self.draft_list()
+                if drafts:
+                    self.inspect(drafts[0])
+            self._ready_editor(editor)
+            self._button("新建章节").click(timeout=TIMEOUT)
             expect(self.page.locator("#draftId")).to_have_value(re.compile(r"^0?$"), timeout=TIMEOUT)
             expect(field).to_have_value("", timeout=TIMEOUT)
         self._assert_author()
@@ -501,28 +555,36 @@ class Writer:
                 )
                 option.click(timeout=TIMEOUT)
             expect(selected).to_have_text(volume.title, timeout=TIMEOUT)
-        field.fill(chapter.name, timeout=TIMEOUT)
-        html_body = "".join(f"<p>{html.escape(line)}</p>" for line in chapter.body.split("\n")) if replace_body else None
         self._ready_editor(editor)
+        if attachment_edit:
+            self._replace_plain_paragraphs(editor, *attachment_edit, apply=True)
+        if field.input_value(timeout=TIMEOUT) != chapter.name:
+            field.fill(chapter.name, timeout=TIMEOUT)
+        html_body = None
+        if replace_body and not attachment_edit:
+            html_body = "".join(f"<p>{html.escape(line)}</p>" for line in chapter.body.split("\n"))
         readback = self.page.evaluate(
-            """([id, content]) => {
+            """([id, content, changed]) => {
                 const editor = window.tinymce.get(id);
                 if (content !== null) {
                     editor.setContent(content);
+                }
+                if (changed) {
                     if (typeof editor.dispatch === 'function') editor.dispatch('input');
                     else editor.fire('input');
                 }
                 return editor.getContent({format: 'text'});
-            }""", [editor, html_body]
+            }""", [editor, html_body, replace_body]
         )
         if body_text(readback) != chapter.body:
             raise SyncError(f"第{chapter.number}章的编辑器正文回读不一致。")
         expect(field).to_have_value(chapter.name, timeout=TIMEOUT)
         path = urlsplit(self.page.url).path
+        remote_id = remote.id if remote else None
         if editor == "published_editor":
-            return Prepared(self._button("保存"), UPDATE, path, chapter.name)
+            return Prepared(self._button("保存"), UPDATE, path, chapter.name, remote_id)
         if not publish:
-            return Prepared(self._button("保存"), SAVE, path, chapter.name)
+            return Prepared(self._button("保存"), SAVE, path, chapter.name, remote_id)
 
         self._button("发布").click(timeout=TIMEOUT)
         dialog = self.page.get_by_role("dialog").filter(has_text="确认章节信息")
@@ -532,11 +594,15 @@ class Writer:
         if dialog.get_by_text(volume.title, exact=True).count() != 1:
             raise SyncError("发布确认框里的分卷和计划不一致。")
         dialog.get_by_role("radio", name="立即", exact=True).check(timeout=TIMEOUT)
-        return Prepared(dialog.get_by_role("button", name=label_pattern("确定")), SAVE, path, chapter.name)
+        return Prepared(dialog.get_by_role("button", name=label_pattern("确定")), SAVE, path, chapter.name, remote_id)
 
     def write(self, prepared: Prepared) -> dict:
         self._assert_author()
+        identity_field = "#chapterId" if prepared.endpoint == UPDATE else "#draftId"
+        identity = self.page.locator(identity_field).input_value(timeout=TIMEOUT)
+        same_id = identity in {"", "0"} if prepared.remote_id is None else identity == str(prepared.remote_id)
         if (urlsplit(self.page.url).path != prepared.path
+                or not same_id
                 or self.page.locator("#chapterName").input_value(timeout=TIMEOUT) != prepared.chapter_name):
             raise Rejected("编辑器目标发生变化，请重新确认本章。")
         after = self.sequence
