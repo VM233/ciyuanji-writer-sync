@@ -1,0 +1,6 @@
+/.ciyuanji-sync/
+/ciyuanji_sync_config.json
+/ciyuanji_sync_config.local.json
+__pycache__/
+*.pyc
+*.log

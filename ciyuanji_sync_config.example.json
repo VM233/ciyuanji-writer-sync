@@ -1,0 +1,9 @@
+{
+  "book_id": null,
+  "book_name": "",
+  "manuscript": "章节",
+  "volume": "正文",
+  "state_file": ".ciyuanji-sync/state.json",
+  "profile_dir": ".ciyuanji-sync/browser-profile",
+  "login_timeout_seconds": 300
+}
