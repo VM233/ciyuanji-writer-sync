@@ -11,6 +11,8 @@ from pathlib import Path
 CHAPTER_LINE = re.compile(r"^\s*第\s*([0-9零〇一二两三四五六七八九十百千]+)\s*[章回节话]\s*[:：、]?\s*(.*?)\s*$")
 DIGITS = dict(zip("零〇一二两三四五六七八九", (0, 0, 1, 2, 2, 3, 4, 5, 6, 7, 8, 9)))
 UNITS = {"十": 10, "百": 100, "千": 1000}
+DEFAULT_PARALLEL_PAGES = 3
+PARALLEL_PAGE_CHOICES = (1, 2, 3, 4)
 
 
 class SyncError(Exception):
@@ -132,6 +134,7 @@ class Config:
     volume: str
     channel: str | None
     login_timeout: int
+    parallel_pages: int = DEFAULT_PARALLEL_PAGES
 
     @classmethod
     def load(cls, path: Path) -> Config:
@@ -146,6 +149,9 @@ class Config:
         timeout = values.get("login_timeout_seconds", 300)
         if type(timeout) is not int or timeout <= 0:
             raise SyncError("login_timeout_seconds 必须是正整数。")
+        pages = values.get("parallel_pages", DEFAULT_PARALLEL_PAGES)
+        if type(pages) is not int or pages not in PARALLEL_PAGE_CHOICES:
+            raise SyncError("parallel_pages 必须是 1 到 4 的整数。")
         name, volume = values.get("book_name", ""), values.get("volume", "")
         channel = values.get("browser_channel", "msedge" if os.name == "nt" else None)
         if not isinstance(name, str) or not isinstance(volume, str) or (channel is not None and not isinstance(channel, str)):
@@ -160,7 +166,7 @@ class Config:
                 raise SyncError(f"配置项 {key} 必须是有效路径。")
             sources[key] = (path.parent / value).resolve()
         return cls(sources["manuscript"], sources["state_file"], sources["profile_dir"],
-                   book_id, name.strip(), volume.strip(), channel, timeout)
+                   book_id, name.strip(), volume.strip(), channel, timeout, pages)
 
 
 def load_object(path: Path) -> dict:
@@ -172,13 +178,24 @@ def load_object(path: Path) -> dict:
 
 def load_state(path: Path, book_id: int | None) -> dict:
     if not path.exists():
-        return {"version": 1, "book_id": book_id, "chapters": {}, "pending": None}
+        return {"version": 2, "book_id": book_id, "chapters": {}, "pending": {}}
     state = load_object(path)
     stored_id = state.get("book_id")
-    if (state.get("version") != 1 or not isinstance(state.get("chapters"), dict)
-            or (book_id is not None and stored_id != book_id)
-            or (state.get("pending") is not None and not isinstance(state["pending"], dict))):
+    if (state.get("version") not in (1, 2) or not isinstance(state.get("chapters"), dict)
+            or (book_id is not None and stored_id != book_id)):
         raise SyncError("同步记录格式或书号不符。请核对逐书配置和状态文件。")
+    if state["version"] == 1:
+        legacy = state.get("pending")
+        if legacy is not None and (not isinstance(legacy, dict) or type(legacy.get("number")) is not int):
+            raise SyncError("旧版待确认记录缺少章号。")
+        state["pending"] = {str(legacy["number"]): legacy} if legacy is not None else {}
+        state["version"] = 2
+    if not isinstance(state.get("pending"), dict):
+        raise SyncError("同步记录的待确认条目格式不符。")
+    for key, row in state["pending"].items():
+        if (not key.isdecimal() or int(key) < 1 or not isinstance(row, dict)
+                or row.get("mode") not in {"sync", "publish"} or not isinstance(row.get("hash"), str)):
+            raise SyncError(f"第{key}章的待确认条目无效。")
     for key, row in state["chapters"].items():
         if not key.isdecimal() or not isinstance(row, dict) or "hash" not in row or "status" not in row:
             raise SyncError(f"第{key}章的同步记录无效。")

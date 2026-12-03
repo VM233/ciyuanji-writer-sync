@@ -2,12 +2,18 @@ from __future__ import annotations
 
 import contextlib
 import html
+import inspect
 import json
+import math
 import re
 import time
 from collections import deque
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+from pathlib import Path
 from urllib.parse import urlsplit
+from weakref import WeakKeyDictionary
 
 from manuscript import Chapter, Config, SyncError, body_text, exclusive
 
@@ -31,6 +37,24 @@ class LoginRequired(SyncError):
 
 class Rejected(SyncError):
     """The platform returned an explicit refusal."""
+
+
+class RateLimited(Rejected):
+    def __init__(self, retry_after: str | None):
+        super().__init__("次元姬请求过于频繁，请稍后再试。")
+        self.seconds = 60
+        if retry_after and re.fullmatch(r"[0-9]+", retry_after.strip()):
+            self.seconds = max(1, int(retry_after))
+        elif retry_after:
+            try:
+                retry_at = parsedate_to_datetime(retry_after)
+                self.seconds = max(1, math.ceil((retry_at - datetime.now(timezone.utc)).total_seconds()))
+            except (TypeError, ValueError, OverflowError):
+                pass
+
+
+class ReadInterrupted(SyncError):
+    pass
 
 
 def number(value, label: str) -> int:
@@ -91,41 +115,94 @@ class Prepared:
 
 
 @contextlib.contextmanager
-def start_writer(config: Config):
+def start_writer(config: Config, *, parallel: bool = False):
     try:
         from playwright.sync_api import sync_playwright
     except ImportError as exc:
         raise SyncError("请先安装 requirements-ciyuanji-sync.txt 中的 Playwright。") from exc
     config.profile_dir.mkdir(parents=True, exist_ok=True)
     with exclusive(config.profile_dir / "ciyuanji.lock"), sync_playwright() as playwright:
+        previous_endpoint = profile_endpoint(config.profile_dir) if parallel else None
+        launch = {}
+        if parallel:
+            launch["args"] = ["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1"]
         context = playwright.chromium.launch_persistent_context(
-            str(config.profile_dir), channel=config.channel, headless=False, viewport={"width": 1440, "height": 960}
+            str(config.profile_dir), channel=config.channel, headless=False, viewport={"width": 1440, "height": 960},
+            **launch,
         )
         try:
             page = context.pages[0] if context.pages else context.new_page()
-            yield Writer(page, config.login_timeout)
+            endpoint = profile_endpoint(config.profile_dir) if parallel else None
+            yield Writer(page, config.login_timeout, endpoint if endpoint != previous_endpoint else None)
         finally:
             context.close()
 
 
+def profile_endpoint(profile: Path) -> str | None:
+    try:
+        port, path = (profile / "DevToolsActivePort").read_text(encoding="ascii").splitlines()[:2]
+    except (OSError, ValueError):
+        return None
+    if (re.fullmatch(r"[1-9][0-9]{0,4}", port) and int(port) <= 65535
+            and re.fullmatch(r"/devtools/browser/[0-9a-fA-F-]+", path)):
+        return f"ws://127.0.0.1:{port}{path}"
+    return None
+
+
+@contextlib.contextmanager
+def start_worker(endpoint: str, book_id: int, login_timeout: int):
+    from playwright.sync_api import sync_playwright
+
+    # A Playwright connection belongs to one thread. The default context keeps the shared author login.
+    with sync_playwright() as playwright:
+        connect = playwright.chromium.connect_over_cdp
+        options = {"timeout": TIMEOUT}
+        if "no_defaults" in inspect.signature(connect).parameters:
+            options["no_defaults"] = True
+        browser = connect(endpoint, **options)
+        try:
+            if not browser.contexts:
+                raise SyncError("工作标签页没有可用的浏览器会话。")
+            page = browser.contexts[0].new_page()
+            try:
+                worker = Writer(page, login_timeout)
+                worker.book_id = book_id
+                yield worker
+            finally:
+                with contextlib.suppress(Exception):
+                    page.close()
+        finally:
+            with contextlib.suppress(Exception):
+                browser.close()
+
+
 class Writer:
-    def __init__(self, page, login_timeout: int):
+    def __init__(self, page, login_timeout: int, endpoint: str | None = None):
         self.page = page
         self.login_timeout = login_timeout
+        self.endpoint = endpoint
         self.book_id: int | None = None
         self.sequence = 0
         self.view_start = 0
         self.responses: deque = deque(maxlen=120)
+        self.request_order = WeakKeyDictionary()
         self.volumes: tuple[Volume, ...] = ()
         self.section: str | None = None
         self.volume_chapters: dict[int, tuple[Remote, ...]] = {}
+        page.on("request", self._remember_request)
         page.on("response", self._remember)
 
-    def _remember(self, response) -> None:
-        url = urlsplit(response.url)
-        if session_url(response.url) and url.path.startswith((API + "chapter/", API + "volume/")):
+    def _remember_request(self, request) -> None:
+        url = urlsplit(request.url)
+        if session_url(request.url) and url.path.startswith((API + "chapter/", API + "volume/")):
             self.sequence += 1
-            self.responses.append((self.sequence, url.path[len(API):], response))
+            self.request_order[request] = self.sequence
+
+    def _remember(self, response) -> None:
+        sequence = self.request_order.pop(response.request, None)
+        if sequence is not None and session_url(response.url):
+            path = urlsplit(response.url).path
+            self.responses.append((sequence, path[len(API):], response))
 
     def _assert_author(self) -> None:
         if not session_url(self.page.url):
@@ -188,12 +265,21 @@ class Writer:
         return cursor
 
     def _data(self, response, *, writing: bool = False) -> dict:
+        from playwright.sync_api import Error as PlaywrightError
+
+        if response.status == 429:
+            raise RateLimited(response.headers.get("retry-after"))
         if response.status == 401:
             raise LoginRequired(rejected_request=writing)
         if not response.ok:
             raise SyncError(f"次元姬请求失败，HTTP {response.status}。")
         try:
             reply = response.json()
+        except PlaywrightError as exc:
+            if not writing and "No resource with given identifier found" in str(exc):
+                endpoint = urlsplit(response.url).path.rsplit("/", 1)[-1]
+                raise ReadInterrupted(f"次元姬页面重载时丢失了 {endpoint} 的回执。") from exc
+            raise
         except ValueError as exc:
             self._assert_author()
             raise SyncError("次元姬返回了无法确认的响应。") from exc
@@ -201,6 +287,8 @@ class Writer:
             raise SyncError("次元姬返回了无法确认的响应。")
         message = str(reply.get("msg") or "").split("\n", 1)[0][:160]
         if str(reply.get("code")) != "200" or reply.get("ok") is False:
+            if re.search(r"(?:请求|操作)(?:过于|太)?频繁", message):
+                raise RateLimited(response.headers.get("retry-after"))
             if re.search(r"未登录|请先登录|请重新登录|登录.{0,8}(失效|过期)", message):
                 raise LoginRequired(rejected_request=writing)
             self._assert_author()
@@ -216,12 +304,12 @@ class Writer:
     def _wait_data(self, endpoint: str, after: int, *, method: str = "GET",
                    match=None) -> dict:
         deadline = time.monotonic() + TIMEOUT / 1000
-        cursor = after
+        seen = set()
         while time.monotonic() < deadline:
             for sequence, name, response in tuple(self.responses):
-                if sequence <= cursor or name != endpoint or response.request.method != method:
+                if sequence <= after or sequence in seen or name != endpoint or response.request.method != method:
                     continue
-                cursor = sequence
+                seen.add(sequence)
                 data = self._data(response, writing=method == "POST")
                 if match is None or match(data):
                     return data
@@ -347,14 +435,13 @@ class Writer:
             expect(row).to_have_count(1, timeout=TIMEOUT)
             after = self.sequence
             row.click(timeout=TIMEOUT)
-        expect(identity).to_have_value(str(remote.id), timeout=TIMEOUT)
-        expect(self.page.locator("#chapterName")).to_have_value(remote.name, timeout=TIMEOUT)
-
         def matches(payload):
             detail = payload.get(data_key) or {}
             return str(detail.get(id_key)) == str(remote.id)
 
         data = self._wait_data(endpoint, after, match=matches)[data_key]
+        expect(identity).to_have_value(str(remote.id), timeout=TIMEOUT)
+        expect(self.page.locator("#chapterName")).to_have_value(remote.name, timeout=TIMEOUT)
         if data.get("chapterName") != remote.name or not isinstance(data.get("content"), str):
             raise SyncError("打开的编辑器与目录中的标题或正文格式不一致。")
         if data.get("bookId") is not None and str(data["bookId"]) != str(self.book_id):

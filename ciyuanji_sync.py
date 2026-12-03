@@ -3,16 +3,24 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import time
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import ExitStack
 from pathlib import Path
+from threading import Lock
 
 from manuscript import (
-    Chapter, Config, SyncError, body_text, exclusive, heading, load_state, read_manuscript, save_state,
-    select_chapters,
+    PARALLEL_PAGE_CHOICES, Chapter, Config, SyncError, body_text, exclusive, heading, load_state,
+    read_manuscript, save_state, select_chapters,
 )
-from writer import Catalog, LoginRequired, Rejected, Remote, Writer, number, start_writer
+from writer import (
+    Catalog, LoginRequired, RateLimited, ReadInterrupted, Rejected, Remote, Writer, number, start_worker, start_writer,
+)
 
 CHECKED = {"draft", "published", "submitted", "listed"}
 WAITING_REVIEW = {"1", "3"}
+SERIAL_CHECK_BATCH_SIZE = 18
 
 
 def index_remote(rows: tuple[Remote, ...], local: dict[int, Chapter]) -> dict[int, Remote]:
@@ -61,55 +69,100 @@ def content_digest(chapter: Chapter, name: str, content: str) -> str | None:
 
 class SyncRun:
     def __init__(self, writer: Writer, config: Config, local: dict[int, Chapter], state: dict,
-                 volume: str, recheck: bool):
+                 volume: str, recheck: bool, state_lock=None):
         self.writer = writer
         self.config = config
         self.local = local
         self.state = state
         self.volume = volume
         self.recheck = recheck
+        self.state_lock = state_lock if state_lock is not None else Lock()
+        self.waited_for_platform = False
+
+    def for_writer(self, writer: Writer) -> SyncRun:
+        run = SyncRun(writer, self.config, self.local, self.state, self.volume, self.recheck, self.state_lock)
+        run.catalog, run.drafts, run.published = self.catalog, self.drafts, self.published
+        return run
 
     def refresh(self) -> None:
         self.catalog = self.writer.catalog()
         self.drafts = index_remote(self.catalog.drafts, self.local)
         self.published = index_remote(self.catalog.published, self.local)
 
+    def wait_for_platform(self, error: RateLimited) -> None:
+        if self.waited_for_platform:
+            raise error
+        self.waited_for_platform = True
+        print(f"次元姬请求过于频繁。等待 {error.seconds} 秒后继续。", flush=True)
+        time.sleep(error.seconds)
+
     def request(self, action):
-        try:
-            return action()
-        except Exception as exc:
-            if not isinstance(exc, LoginRequired) and not self.writer.needs_login():
-                raise
-            self.writer.bind(self.config)
-            self.refresh()
-            return action()
+        retried_login = False
+        retried_read = False
+        while True:
+            try:
+                return action()
+            except RateLimited as exc:
+                self.wait_for_platform(exc)
+            except ReadInterrupted:
+                if retried_read:
+                    raise
+                retried_read = True
+            except Exception as exc:
+                if retried_login or (not isinstance(exc, LoginRequired) and not self.writer.needs_login()):
+                    raise
+                retried_login = True
+                self.writer.bind(self.config)
+            self.initialize()
 
     def initialize(self) -> None:
-        for attempt in range(2):
+        retried_login = False
+        retried_read = False
+        while True:
             try:
                 self.refresh()
                 return
-            except LoginRequired:
-                if attempt:
+            except RateLimited as exc:
+                self.wait_for_platform(exc)
+            except ReadInterrupted:
+                if retried_read:
                     raise
+                retried_read = True
+            except LoginRequired:
+                if retried_login:
+                    raise
+                retried_login = True
                 self.writer.bind(self.config)
 
     def record(self, chapter: Chapter, status: str, remote: Remote | None, *, clear_pending: bool = False) -> None:
-        self.state["chapters"][str(chapter.number)] = {
-            "hash": chapter.digest, "status": status, "remote_id": remote.id if remote else None,
-        }
-        if clear_pending:
-            self.state["pending"] = None
-        save_state(self.config.state_file, self.state)
+        key = str(chapter.number)
+        with self.state_lock:
+            self.state["chapters"][key] = {
+                "hash": chapter.digest, "status": status, "remote_id": remote.id if remote else None,
+            }
+            if clear_pending:
+                self.state["pending"].pop(key, None)
+            save_state(self.config.state_file, self.state)
 
-    def resolve_pending(self, retry: bool) -> None:
-        pending = self.state.get("pending")
+    def pending(self, chapter: Chapter) -> dict | None:
+        with self.state_lock:
+            entry = self.state["pending"].get(str(chapter.number))
+            return entry.copy() if entry else None
+
+    def record_pending(self, chapter: Chapter, entry: dict | None) -> None:
+        key = str(chapter.number)
+        with self.state_lock:
+            if entry is None:
+                self.state["pending"].pop(key, None)
+            else:
+                self.state["pending"][key] = entry.copy()
+            save_state(self.config.state_file, self.state)
+
+    def resolve_pending(self, chapter: Chapter, retry: bool = False) -> None:
+        pending = self.pending(chapter)
         if not pending:
             return
-        number = pending.get("number")
-        if type(number) is not int or number not in self.local or pending.get("mode") not in {"sync", "publish"}:
-            raise SyncError("有一条未确认的提交记录。请先核对其章号和本地章节。")
-        chapter = self.local[number]
+        number = chapter.number
         entries = self.drafts if pending["mode"] == "sync" else self.published
         existing = entries.get(number)
         if existing and (not pending.get("remote_id") or pending["remote_id"] == existing.id):
@@ -120,13 +173,11 @@ class SyncRun:
                 if pending["hash"] == chapter.digest:
                     self.record(chapter, status, existing, clear_pending=True)
                 else:
-                    self.state["pending"] = None
-                    save_state(self.config.state_file, self.state)
+                    self.record_pending(chapter, None)
                 print(f"第{number}章上次操作已从后台回读确认。", flush=True)
                 return
         if retry:
-            self.state["pending"] = None
-            save_state(self.config.state_file, self.state)
+            self.record_pending(chapter, None)
             print(f"已按本次指令解除第{number}章的待确认记录。", flush=True)
             return
         raise SyncError(f"第{number}章上次写入结果待确认。工具已复查后台。"
@@ -146,17 +197,27 @@ class SyncRun:
         kind = "草稿" if remote.kind == "draft" else "已发目录"
         print(f"第{chapter.number}章 · {kind} · {'与本地一致' if same else '有差异'} · {chapter.title}", flush=True)
 
+    def already_synced(self, chapter: Chapter) -> bool:
+        remote = self.published.get(chapter.number) or self.drafts.get(chapter.number)
+        key = str(chapter.number)
+        with self.state_lock:
+            if key in self.state["pending"]:
+                return False
+            record = self.state["chapters"].get(key, {})
+        return bool(not self.recheck and record.get("hash") == chapter.digest
+                    and remote and record.get("remote_id") == remote.id and record.get("status") in CHECKED
+                    and heading(remote.name) == (chapter.number, chapter.title))
+
     def process(self, chapter: Chapter, mode: str) -> None:
-        self.resolve_pending(False)
+        self.resolve_pending(chapter)
         published = self.published.get(chapter.number)
         remote = published or self.drafts.get(chapter.number)
-        record = self.state["chapters"].get(str(chapter.number), {})
+        with self.state_lock:
+            record = self.state["chapters"].get(str(chapter.number), {})
         if record.get("status") == "submitted" and published is None:
             print(f"第{chapter.number}章已有平台受理回执，等待进入已发目录。", flush=True)
             return
-        if (mode == "sync" and not self.recheck and record.get("hash") == chapter.digest
-                and remote and record.get("remote_id") == remote.id and record.get("status") in CHECKED
-                and heading(remote.name) == (chapter.number, chapter.title)):
+        if mode == "sync" and self.already_synced(chapter):
             print(f"第{chapter.number}章已同步。", flush=True)
             return
         current = self.writer.inspect(remote) if remote else None
@@ -182,17 +243,16 @@ class SyncRun:
                 raise SyncError(f"第{chapter.number}章的后台审核状态无法确认。")
         volume = choose_volume(self.catalog, self.volume, current.volume_id if current else None)
         prepared = self.writer.prepare(chapter, remote, volume, publish=mode == "publish")
-        self.state["pending"] = {
-            "number": chapter.number, "hash": chapter.digest, "mode": mode,
+        pending = {
+            "hash": chapter.digest, "mode": mode,
             "remote_id": remote.id if remote and (mode == "sync" or published) else None,
         }
-        save_state(self.config.state_file, self.state)
+        self.record_pending(chapter, pending)
         try:
             receipt = self.writer.write(prepared)
         except (Rejected, LoginRequired) as exc:
             if isinstance(exc, Rejected) or exc.rejected_request:
-                self.state["pending"] = None
-                save_state(self.config.state_file, self.state)
+                self.record_pending(chapter, None)
             raise
 
         if mode == "publish":
@@ -212,8 +272,8 @@ class SyncRun:
         returned_id = stored.get("draftId") if isinstance(stored, dict) else None
         if returned_id is not None:
             returned_id = number(returned_id, "已保存草稿 ID")
-            self.state["pending"]["remote_id"] = returned_id
-            save_state(self.config.state_file, self.state)
+            pending["remote_id"] = returned_id
+            self.record_pending(chapter, pending)
         self.drafts = index_remote(self.writer.draft_list(), self.local)
         confirmed = self.drafts.get(chapter.number)
         if (confirmed is None or (returned_id is not None and confirmed.id != returned_id)
@@ -224,6 +284,96 @@ class SyncRun:
             raise SyncError(f"第{chapter.number}章草稿回读的标题、正文或分卷与本地不符。")
         self.record(chapter, "draft", confirmed, clear_pending=True)
         print(f"第{chapter.number}章已保存到草稿箱并回读。", flush=True)
+
+
+def run_parallel(run: SyncRun, chapters: list[Chapter], pages: int, action) -> None:
+    endpoint, book_id = run.writer.endpoint, run.writer.book_id
+    if not endpoint or book_id is None:
+        raise SyncError("并行任务缺少已登录的作者会话。")
+
+    remaining = chapters
+    retried_login = False
+    retried_read = False
+    while remaining:
+        count = min(pages, len(remaining))
+        if count > 1:
+            print(f"使用 {count} 个工作标签页处理 {len(remaining)} 章。", flush=True)
+        queue = deque(remaining)
+        completed = set()
+        queue_lock = Lock()
+        failures = []
+
+        def stop_dispatch():
+            with queue_lock:
+                queue.clear()
+
+        def drain(worker):
+            try:
+                while True:
+                    with queue_lock:
+                        if not queue:
+                            return
+                        chapter = queue.popleft()
+                    action(worker, chapter)
+                    with queue_lock:
+                        completed.add(chapter.number)
+            except BaseException as exc:
+                stop_dispatch()
+                if (isinstance(exc, Exception) and not isinstance(exc, (LoginRequired, RateLimited))
+                        and worker.writer.needs_login()):
+                    raise LoginRequired() from exc
+                raise
+
+        def work():
+            with ExitStack() as cleanup:
+                try:
+                    writer = cleanup.enter_context(start_worker(endpoint, book_id, run.config.login_timeout))
+                except BaseException:
+                    stop_dispatch()
+                    raise
+                drain(run.for_writer(writer))
+
+        # The owner already opened the book's directory. Keep it working while the other tabs start.
+        with ThreadPoolExecutor(max_workers=max(1, count - 1)) as pool:
+            try:
+                futures = [pool.submit(work) for _ in range(count - 1)]
+                try:
+                    drain(run.for_writer(run.writer))
+                except Exception as exc:
+                    failures.append(exc)
+                for future in as_completed(futures):
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        failures.append(exc)
+            except BaseException:
+                stop_dispatch()
+                raise
+        if not failures:
+            return
+        failure = next((item for item in failures if not isinstance(item, (LoginRequired, RateLimited, ReadInterrupted))), None)
+        if failure is not None:
+            raise failure
+        limits = [item for item in failures if isinstance(item, RateLimited)]
+        if limits:
+            run.wait_for_platform(max(limits, key=lambda item: item.seconds))
+            pages = 1
+            print("限流恢复后用单页继续本批剩余章节。", flush=True)
+        login_failure = next((item for item in failures if isinstance(item, LoginRequired)), None)
+        if login_failure is not None:
+            if retried_login:
+                raise login_failure
+            retried_login = True
+            run.writer.bind(run.config)
+        read_failure = next((item for item in failures if isinstance(item, ReadInterrupted)), None)
+        if read_failure is not None:
+            if retried_read:
+                raise read_failure
+            retried_read = True
+        remaining = [chapter for chapter in remaining if chapter.number not in completed]
+        if not remaining:
+            return
+        run.initialize()
 
 
 def make_parser():
@@ -239,6 +389,8 @@ def make_parser():
         targets = command.add_mutually_exclusive_group()
         targets.add_argument("--all", action="store_true", help="选择全部章节")
         targets.add_argument("--chapters", metavar="2,5,8-12", help="指定章号或范围")
+        if mode in {"check", "sync"}:
+            command.add_argument("--jobs", type=int, choices=PARALLEL_PAGE_CHOICES, help="并行工作标签页数")
         if mode in {"sync", "publish"}:
             command.add_argument("--volume", help="为新稿指定后台分卷名")
             command.add_argument("--recheck", action="store_true", help="重新回读所选章节")
@@ -278,32 +430,66 @@ def execute(args, config: Config) -> int:
     selected = select_chapters(local, args.chapters)
     if args.mode == "plan":
         state = load_state(config.state_file, config.book_id)
-        planned = [c for c in selected if state["chapters"].get(str(c.number), {}).get("hash") != c.digest]
+        planned = [c for c in selected if str(c.number) in state["pending"]
+                   or state["chapters"].get(str(c.number), {}).get("hash") != c.digest]
         print(f"选中 {len(selected)} 章，按本地记录待核对 {len(planned)} 章。")
         for chapter in planned:
             print(chapter.name)
-        if state.get("pending"):
-            print(f"还有第{state['pending'].get('number')}章写入结果待确认。")
+        if state["pending"]:
+            waiting = "、".join(sorted(state["pending"], key=int))
+            print(f"还有第{waiting}章写入结果待确认。")
         return 0
     if args.mode == "publish" and (not args.confirm_publish or not (args.all or args.chapters)):
         raise SyncError("发布需指定 --chapters 或 --all，并传入 --confirm-publish。")
 
-    with exclusive(config.state_file.parent / "sync.lock"), start_writer(config) as writer:
+    requested_pages = getattr(args, "jobs", None)
+    pages = requested_pages or config.parallel_pages
+    if args.mode == "publish" or (args.mode == "check" and not (args.all or args.chapters)):
+        pages = 1
+    if args.mode == "check" and requested_pages is None and len(selected) <= SERIAL_CHECK_BATCH_SIZE:
+        pages = 1
+    with exclusive(config.state_file.parent / "sync.lock"), start_writer(config, parallel=pages > 1 and len(selected) > 1) as writer:
         book = writer.bind(config)
         state = load_state(config.state_file, writer.book_id)
         run = SyncRun(writer, config, local, state, getattr(args, "volume", "") or config.volume,
                       getattr(args, "recheck", False))
         run.initialize()
+        if args.mode == "check" and requested_pages is None:
+            reads = sum(chapter.number in run.published or chapter.number in run.drafts for chapter in selected)
+            if reads <= SERIAL_CHECK_BATCH_SIZE:
+                pages = 1
+        if run.waited_for_platform:
+            pages = 1
         print(f"已核对《{book.get('bookName')}》书号 {writer.book_id}。本地 {len(local)} 章，"
               f"已发目录 {len(run.catalog.published)} 章，草稿 {len(run.catalog.drafts)} 章。", flush=True)
-        if args.mode == "check":
-            if args.all or args.chapters:
-                for chapter in selected:
-                    run.request(lambda: run.check(chapter))
+        if args.mode == "check" and not (args.all or args.chapters):
             return 0
-        run.request(lambda: run.resolve_pending(getattr(args, "retry_unconfirmed", False)))
-        for chapter in selected:
-            run.request(lambda: run.process(chapter, args.mode))
+        if getattr(args, "retry_unconfirmed", False):
+            # The option applies to existing records within the selection, before any new submissions.
+            for chapter in selected:
+                run.request(lambda: run.resolve_pending(chapter, retry=True))
+        if args.mode == "sync":
+            pending = []
+            for chapter in selected:
+                if run.already_synced(chapter):
+                    print(f"第{chapter.number}章已同步。", flush=True)
+                else:
+                    pending.append(chapter)
+            selected = pending
+
+        def action(worker, chapter):
+            if args.mode == "check":
+                worker.check(chapter)
+            else:
+                worker.process(chapter, args.mode)
+
+        if pages > 1 and len(selected) > 1 and writer.endpoint:
+            run_parallel(run, selected, pages, action)
+        else:
+            if pages > 1 and len(selected) > 1:
+                print("浏览器当前无法建立工作标签页，本批使用单页。", flush=True)
+            for chapter in selected:
+                run.request(lambda: action(run, chapter))
     return 0
 
 
